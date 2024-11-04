@@ -41,9 +41,10 @@ class Storage(db.Model):
     local_obj_link = db.Column(db.String(256), nullable=True)
     s3_obj_link = db.Column(db.String(256), nullable=True)
     syncd = db.Column(db.Boolean, default=False, nullable=False)
+    is_bucket = db.Column(db.Boolean, default=False, nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     created_at = db.Column(db.DateTime, default=IST, nullable=False)
-    json_data = db.Column(db.JSON, nullable=True)
+    meta_data = db.Column(db.JSON, nullable=True)
 
     parent_id = db.Column(db.Integer, db.ForeignKey('storage.id'), nullable=True)
     children = db.relationship('Storage', backref=db.backref('parent', remote_side=[id]), lazy=True)

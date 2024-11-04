@@ -116,9 +116,9 @@ def generate_otp_email(otp):
 	return message_html
 
 
-def get_otp_list(id:int=None):
+def get_otp_list(otp_file_path:str=None, id:int=None):
 	otp_list = []
-	with open('otps.json', 'r') as otp_json:
+	with open(otp_file_path, 'r') as otp_json:
 		otp_list = json.load(otp_json)
 
 	if not id:
@@ -130,6 +130,6 @@ def get_otp_list(id:int=None):
 	return otp_list
 
 
-def put_otp_list(otp_list:list=None):
-	with open('otps.json', 'w') as otp_json:
+def put_otp_list(otp_file_path:str=None, otp_list:list=None):
+	with open(otp_file_path, 'w') as otp_json:
 		json.dump(otp_list, otp_json, indent=4)

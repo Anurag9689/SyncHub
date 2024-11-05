@@ -4,7 +4,7 @@ import random
 from flask_cors import CORS
 from datetime import timedelta
 from werkzeug.utils import secure_filename
-from flask import Flask, jsonify, request, Blueprint
+from flask import Flask, jsonify, request, Blueprint, send_from_directory, url_for
 from flask_jwt_extended import JWTManager, jwt_required, create_access_token, get_jwt_identity
 from models import db, User, Storage, ResetQuestions
 from utils import send_emails_concurrently, get_otp_list, put_otp_list, generate_otp_email, IST
@@ -126,8 +126,11 @@ def register():
 	new_user.set_password(password1)
 	# new_user.token = create_access_token(identity=email)
 	db.session.add(new_user)
-	db.session.commit()
 
+	try:
+		db.session.commit()
+	except Exception as e:
+		return jsonify({'message' : 'User with same email address already exists.'}), http_status_codes['HTTP_400_BAD_REQUEST']
 
 	# Send emails concurrently
 	otp = "".join(str(random.randint(0,9)) for _ in range(6))
@@ -165,9 +168,12 @@ def register_verification():
 
 		otp_list = get_otp_list(OTP_STORE_PATH)
 		print("otp_list (before): ", otp_list)
-		for index, otp in enumerate(otp_list):
-			if otp['id'] == user_id and otp['otp'] == otp:
-				otp_list.pop(index)
+		index_to_remove = None
+		for index, otp_json in enumerate(otp_list):
+			if otp_json['id'] == user_id and otp_json['otp'] == otp:
+				index_to_remove = index
+				break
+		otp_list.pop(index_to_remove)
 		print("otp_list (after): ", otp_list)
 		put_otp_list(OTP_STORE_PATH, otp_list)
 
@@ -295,7 +301,35 @@ def dashboard():
 	valid, json_val, current_user = is_fully_authorized(current_user_email)
 	if not valid:
 		return json_val
+
+	profile = {
+		"user_id" : current_user.id,
+		"username" : current_user.username,
+		"email" : current_user.email,
+		"reset_question" : current_user.rst_ques.value,
+		"reset_answer" : current_user.rst_ans,
+		"storage" : current_user.get_storage_tree()
+	}
+	return jsonify(profile), http_status_codes['HTTP_200_OK']
+
+
+@views_bp.route('/get_file/<int:object_id>', methods=['GET'])
+@jwt_required()
+def get_file(object_id):
+	current_user_email = get_jwt_identity()
+	valid, json_val, current_user = is_fully_authorized(current_user_email)
+	if not valid:
+		return json_val
 	
+	storage_obj = db.session.query(Storage).get(object_id)
+	
+	if not storage_obj or not storage_obj.local_obj_link:
+		return jsonify({"message": "File not found."}), http_status_codes['HTTP_404_NOT_FOUND']
+	
+	file_path = storage_obj.local_obj_link
+	directory = UPLOAD_PATH
+
+	return send_from_directory(directory, file_path.split('/')[-1], as_attachment=True)
 
 
 @views_bp.route('/create_bucket', methods=['POST'], strict_slashes=False)
@@ -306,13 +340,13 @@ def create_bucket():
 	if not valid:
 		return json_val
 	data = request.json
-	bucket_name = data.get('bucket_name', None)
+	bucket_name = secure_filename(data.get('bucket_name', None))
 	meta_data = data.get('metadata', None)
 	if not bucket_name:
 		return jsonify({"message" : "Please POST the bucket name."}), http_status_codes['HTTP_406_NOT_ACCEPTABLE']
 
 	same_user_bucket = Storage.query.filter_by(user_id=current_user.id, is_bucket=True, folder=bucket_name)
-	if len(same_user_bucket) > 0:
+	if same_user_bucket.count() > 0:
 		return jsonify(message = "Same name bucket already exists. Please enter a unique bucket name"), http_status_codes['HTTP_409_CONFLICT']
 
 	new_storage = Storage(
@@ -325,7 +359,7 @@ def create_bucket():
 	db.session.add(new_storage)
 	db.session.commit()
 
-	return jsonify({'status' : 'BUCKET_CREATED', 'bucket_id' : new_storage.id, **data}), http_status_codes['HTTP_201_CREATED']
+	return jsonify({'status' : 'BUCKET_CREATED', 'bucket_id' : new_storage.id, "user_id" : current_user.id, **data}), http_status_codes['HTTP_201_CREATED']
 
 
 @views_bp.route('/create_folder', methods=['POST'], strict_slashes=False)
@@ -336,7 +370,7 @@ def create_folder():
 	if not valid:
 		return json_val
 	data = request.json
-	folder_name = data.get('folder_name')
+	folder_name = secure_filename(data.get('folder_name'))
 	meta_data = data.get('metadata')
 	parent_id = data.get('parent_id')
 	if not folder_name:
@@ -344,8 +378,8 @@ def create_folder():
 	if not parent_id:
 		return jsonify({"message" : "Please POST 'parent_id' correctly whether it is a bucket or a folder."}), http_status_codes['HTTP_406_NOT_ACCEPTABLE']
 	
-	same_user_bucket = Storage.query.filter_by(user_id=current_user.id, parent_id=parent_id, is_bucket=False, folder=folder_name)
-	if len(same_user_bucket) > 0:
+	same_user_folder = Storage.query.filter_by(user_id=current_user.id, parent_id=parent_id, is_bucket=False, folder=folder_name)
+	if same_user_folder.count() > 0:
 		return jsonify(message = "Same name folder already exists. Please enter a unique folder name"), http_status_codes['HTTP_409_CONFLICT']
 
 	new_storage = Storage(
@@ -360,7 +394,7 @@ def create_folder():
 	db.session.add(new_storage)
 	db.session.commit()
 
-	return jsonify({'status' : 'FOLDER_CREATED', 'folder_id' : new_storage.id, **data}), http_status_codes['HTTP_201_CREATED']
+	return jsonify({'status' : 'FOLDER_CREATED', 'folder_id' : new_storage.id, "user_id" : current_user.id, **data}), http_status_codes['HTTP_201_CREATED']
 
 
 @views_bp.route('/create_object', methods=['POST'], strict_slashes=False)
@@ -373,7 +407,7 @@ def create_object():
 
 	try:
 		object_file = request.files['object']
-		object_name = object_file.filename
+		object_name = secure_filename(object_file.filename)
 	except Exception as e:
 		return jsonify({"message" : f"Please POST 'object' file correctly. {str(e)}"}), http_status_codes['HTTP_406_NOT_ACCEPTABLE']
 
@@ -395,8 +429,8 @@ def create_object():
 	except Exception as e:
 		return jsonify({"message": f"Failed to save file. {str(e)}"}), http_status_codes['HTTP_500_INTERNAL_SERVER_ERROR']
 	
-	same_user_bucket = Storage.query.filter_by(user_id=current_user.id, parent_id=parent_id, is_bucket=False, folder=object_name)
-	if len(same_user_bucket) > 0:
+	same_user_object = Storage.query.filter_by(user_id=current_user.id, parent_id=int(parent_id), is_bucket=False, folder=object_name)
+	if same_user_object.count() > 0:
 		return jsonify(message = "Same name object already exists. Please rename the object uniquely."), http_status_codes['HTTP_409_CONFLICT']
 
 	new_storage = Storage(
@@ -417,18 +451,20 @@ def create_object():
 				 'object_name' : new_storage.folder, 
 				 'parent_id' : new_storage.parent_id,
 				 'user_id' : new_storage.user_id,
-				 'local_obj_link' : new_storage.local_obj_link,
+				 'local_obj_path' : new_storage.local_obj_link,
+				 'local_obj_link' : url_for('views.get_file', object_id=new_storage.id, _external=True),
 				 'metadata' : metadata
 				 }), http_status_codes['HTTP_201_CREATED']
 
 
-@views_bp.route('/delete_storage', methods=['POST'], strict_slashes=False)
+@views_bp.route('/delete', methods=['POST'], strict_slashes=False)
 @jwt_required()
 def delete_object():
 	current_user_email = get_jwt_identity()
 	valid, json_val, current_user = is_fully_authorized(current_user_email)
 	if not valid:
 		return json_val
+	
 	pass
 
 	

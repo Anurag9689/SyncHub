@@ -1,5 +1,8 @@
+import json
 from utils import IST
 from enum import Enum
+from flask import url_for
+from datetime import datetime
 from dotenv import load_dotenv
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -34,6 +37,41 @@ class User(db.Model):
     def check_password(self, password):
         return check_password_hash(self.password, password)
 
+    def get_storage_tree(self):
+        user_storage_records = Storage.query.filter_by(user_id=self.id).all()
+
+        storage_dict = {record.id: record for record in user_storage_records}
+
+        storage_tree = {}
+
+        def build_tree(node_id):
+            node = storage_dict[node_id]
+
+            node_data = {
+                'id': node.id,
+                'folder': node.folder,
+                'local_obj_path': node.local_obj_link,
+                'local_obj_link' : url_for('views.get_file', object_id=node.id, _external=True) if node.local_obj_link else None,
+                's3_obj_link': node.s3_obj_link,
+                'syncd': node.syncd,
+                'is_bucket': node.is_bucket,
+                'created_at': node.created_at.isoformat(),
+                'meta_data': json.loads(node.meta_data),
+                'children': []
+            }
+
+            for child in node.children:
+                node_data['children'].append(build_tree(child.id))
+
+            return node_data
+
+        for record in user_storage_records:
+            if record.parent_id is None and record.is_bucket:  # Root-level (bucket)
+                storage_tree[record.folder] = build_tree(record.id)
+
+        return storage_tree
+
+
 
 class Storage(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -43,7 +81,7 @@ class Storage(db.Model):
     syncd = db.Column(db.Boolean, default=False, nullable=False)
     is_bucket = db.Column(db.Boolean, default=False, nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
-    created_at = db.Column(db.DateTime, default=IST, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.now(IST), nullable=False)
     meta_data = db.Column(db.JSON, nullable=True)
 
     parent_id = db.Column(db.Integer, db.ForeignKey('storage.id'), nullable=True)

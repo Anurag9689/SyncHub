@@ -457,17 +457,71 @@ def create_object():
 				 }), http_status_codes['HTTP_201_CREATED']
 
 
-@views_bp.route('/delete', methods=['POST'], strict_slashes=False)
+@views_bp.route('/delete', methods=['DELETE'], strict_slashes=False)
 @jwt_required()
 def delete_object():
-	current_user_email = get_jwt_identity()
-	valid, json_val, current_user = is_fully_authorized(current_user_email)
-	if not valid:
-		return json_val
+    current_user_email = get_jwt_identity()
+    valid, json_val, current_user = is_fully_authorized(current_user_email)
+    if not valid:
+        return json_val
 	
-	pass
+	# user can delete a bucket
+	# - Need to delete every object & folder under this bucket
+	# - and then delete this bucket
+	# user can delete a folder
+	# - Need to delete every object under this folder
+	# - and then delete this folder
+	# user can delete a particular object
+	# - only need to delete that object
 
-	
+    # Get `object_id` from query parameters
+    object_id = request.args.get('object_id', type=int)
+    
+    if not object_id:
+        return jsonify({"message": "Please provide a valid object_id."}), 400
+    
+    # Fetch the storage object from the database for the current user
+    storage_obj = Storage.query.filter_by(id=object_id, user_id=current_user.id).first()
+    if not storage_obj:
+        return jsonify({"message": "Object not found or unauthorized access."}), 404
+    
+    def delete_recursive(obj):
+        # Recursively delete children if it's a bucket or folder
+        if obj.children:
+            for child in obj.children:
+                delete_recursive(child)
+        
+        # Delete the file from the local filesystem if it exists
+        if obj.local_obj_link:
+            try:
+                os.remove(obj.local_obj_link)
+            except FileNotFoundError:
+                print(f"File {obj.local_obj_link} not found during deletion.")
+            except Exception as e:
+                print(f"Error deleting file {obj.local_obj_link}: {str(e)}")
+
+        # Finally, delete the object record from the database
+        db.session.delete(obj)
+
+    # Determine if it's a bucket, folder, or individual file and delete accordingly
+    if storage_obj.is_bucket or storage_obj.parent_id:
+        # If it's a bucket or folder, delete recursively
+        delete_recursive(storage_obj)
+    else:
+        # Otherwise, just delete the single object/file
+        if storage_obj.local_obj_link:
+            try:
+                os.remove(storage_obj.local_obj_link)
+            except FileNotFoundError:
+                print(f"File {storage_obj.local_obj_link} not found during deletion.")
+            except Exception as e:
+                print(f"Error deleting file {storage_obj.local_obj_link}: {str(e)}")
+        
+        db.session.delete(storage_obj)
+
+    db.session.commit()
+    return jsonify({"message": "Object deleted successfully."}), 200
+
 
 
 # Configure JWT for authentication

@@ -1,4 +1,5 @@
 import os
+import time
 import json
 import random
 import mimetypes
@@ -6,7 +7,7 @@ from flask_cors import CORS
 from datetime import timedelta
 from werkzeug.utils import secure_filename
 from models import db, User, Storage, ResetQuestions
-from flask import Flask, jsonify, request, Blueprint, send_from_directory, url_for, send_file
+from flask import Flask, jsonify, request, Blueprint, url_for, send_file
 from flask_jwt_extended import JWTManager, jwt_required, create_access_token, get_jwt_identity
 from utils import (send_emails_concurrently, get_otp_list, put_otp_list, generate_otp_email, 
 				   create_bucket, create_folder, upload_file, check_internet, get_fernet_key, decrypt_message)
@@ -64,16 +65,20 @@ def s3_syncer():
 		if check_internet():
 
 			def bucket_sessioner(user, node, depth=0, parent_path="/"):
-				if not node['syncd']:
-					storage = db.session.query(Storage).get(node['id'])
-					if node['is_bucket'] and not node['meta_data'].get('s3_bucket_name', None):
-						s3_bucket_name = f'{node['folder']}--{user.id}'
+				print(f'{"-"*depth} - node.id: {node['id']} - node.folder: {node['folder']}')
+				storage = db.session.get(Storage, node['id'])
+				if node['is_bucket']:
+					if not node['meta_data'].get('s3_bucket_name', None):
+						s3_bucket_name = f'{node['folder']}--{user.id}--{time.time_ns()}'
 						create_bucket(s3_bucket_name)
 						node['meta_data']['s3_bucket_name'] = s3_bucket_name
 						storage.meta_data = json.dumps(node['meta_data'])
 						db.session.commit()
 						parent_path = os.path.join(parent_path, s3_bucket_name)
-					elif not (node['is_bucket'] or node['local_obj_path'] or node['meta_data'].get('s3_key_path', None)):
+					else:
+						parent_path = os.path.join(parent_path, node['meta_data'].get('s3_bucket_name', None))
+				elif not (node['is_bucket'] or node['local_obj_path']):
+					if not node['meta_data'].get('s3_key_path', None):
 						s3_folder_name = node['folder']
 						key = os.path.join(parent_path, s3_folder_name)
 						create_folder(key.strip('/ ') + '/')
@@ -81,16 +86,26 @@ def s3_syncer():
 						storage.meta_data = json.dumps(node['meta_data'])
 						db.session.commit()
 						parent_path = os.path.join(parent_path, s3_folder_name)
-					elif node['local_obj_path']:
-						s3_obj_link = upload_file(parent_path, node['local_obj_path'])
-						if s3_obj_link:
-							storage.s3_obj_link = s3_obj_link
-							storage.syncd = True
-							db.session.commit()
-					for child_node in node['children']:
-						bucket_sessioner(user, child_node, depth=depth+1, parent_path=parent_path)
-					storage.syncd = True
-					db.session.commit()
+					else:
+						parent_path = os.path.join(parent_path, node['meta_data'].get('s3_key_path', None))
+				elif node['local_obj_path'] and not node['syncd']:
+					s3_obj_link = upload_file(parent_path, node['local_obj_path'])
+					if s3_obj_link:
+						storage.s3_obj_link = s3_obj_link
+						storage.syncd = True
+						db.session.commit()
+				for child_node in node['children']:
+					bucket_sessioner(user, child_node, depth=depth+1, parent_path=parent_path)
+				storage.syncd = True
+				db.session.commit()
+
+				print(f"""
+		  		Synced Node => 
+					user_id: {user.id}
+					user_name: {user.username}
+					node_id: {node['id']}
+					node_name: {node['folder']}
+					""", flush=True)
 
 			try:
 				for user in db.session.query(User).all():
@@ -100,6 +115,7 @@ def s3_syncer():
 						bucket_sessioner(user, bucket_info)
 			except Exception as e:
 				print(f"Not able to sync because of {e}")
+				raise
 		else:
 			print("No internet. Not able to sync right now. ¯\\_(ツ)_/¯ ")
 		scheduler.resume()
@@ -492,7 +508,6 @@ def create_local_object():
 				 'parent_id' : new_storage.parent_id,
 				 'user_id' : new_storage.user_id,
 				 'local_obj_path' : new_storage.local_obj_link,
-				 'local_obj_link' : url_for('views.get_file', object_id=new_storage.id, _external=True),
 				 'metadata' : metadata
 				 }), http_status_codes['HTTP_201_CREATED']
 

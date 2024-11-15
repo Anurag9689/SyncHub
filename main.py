@@ -1,20 +1,25 @@
 import os
 import json
 import random
+import mimetypes
 from flask_cors import CORS
 from datetime import timedelta
 from werkzeug.utils import secure_filename
-from flask import Flask, jsonify, request, Blueprint, send_from_directory, url_for
-from flask_jwt_extended import JWTManager, jwt_required, create_access_token, get_jwt_identity
 from models import db, User, Storage, ResetQuestions
-from utils import send_emails_concurrently, get_otp_list, put_otp_list, generate_otp_email, IST
-	# parse_datetime, upload_file_to_s3, image_from_base64, 
-	# get_file_info_from_data_url, test_base64_decoding, add_timezone_factor
+from flask import Flask, jsonify, request, Blueprint, send_from_directory, url_for, send_file
+from flask_jwt_extended import JWTManager, jwt_required, create_access_token, get_jwt_identity
+from utils import (send_emails_concurrently, get_otp_list, put_otp_list, generate_otp_email, 
+				   create_bucket, create_folder, upload_file, check_internet, get_fernet_key, decrypt_message)
+
+from flask_apscheduler import APScheduler
 
 # Create Flask app
 app = Flask(__name__)
 CORS(app)
 
+# Scheduler configuration
+class Config:
+    SCHEDULER_API_ENABLED = True
 
 try:
 	from dotenv import load_dotenv
@@ -51,6 +56,72 @@ db.init_app(app)
 
 with app.app_context():
 	db.create_all()
+
+
+def s3_syncer():
+	with app.app_context():
+		scheduler.pause()
+		if check_internet():
+
+			def bucket_sessioner(user, node, depth=0, parent_path="/"):
+				if not node['syncd']:
+					storage = db.session.query(Storage).get(node['id'])
+					if node['is_bucket'] and not node['meta_data'].get('s3_bucket_name', None):
+						s3_bucket_name = f'{node['folder']}--{user.id}'
+						create_bucket(s3_bucket_name)
+						node['meta_data']['s3_bucket_name'] = s3_bucket_name
+						storage.meta_data = json.dumps(node['meta_data'])
+						db.session.commit()
+						parent_path = os.path.join(parent_path, s3_bucket_name)
+					elif not (node['is_bucket'] or node['local_obj_path'] or node['meta_data'].get('s3_key_path', None)):
+						s3_folder_name = node['folder']
+						key = os.path.join(parent_path, s3_folder_name)
+						create_folder(key.strip('/ ') + '/')
+						node['meta_data']['s3_key_path'] = s3_folder_name
+						storage.meta_data = json.dumps(node['meta_data'])
+						db.session.commit()
+						parent_path = os.path.join(parent_path, s3_folder_name)
+					elif node['local_obj_path']:
+						s3_obj_link = upload_file(parent_path, node['local_obj_path'])
+						if s3_obj_link:
+							storage.s3_obj_link = s3_obj_link
+							storage.syncd = True
+							db.session.commit()
+					for child_node in node['children']:
+						bucket_sessioner(user, child_node, depth=depth+1, parent_path=parent_path)
+					storage.syncd = True
+					db.session.commit()
+
+			try:
+				for user in db.session.query(User).all():
+					store_tree = user.get_storage_tree(generate_url=False)
+					for bucket_name, bucket_info in store_tree.items():
+						print(f"Processing bucket {bucket_name} for user: {user.username} | user_id: {user.id}", flush=True)
+						bucket_sessioner(user, bucket_info)
+			except Exception as e:
+				print(f"Not able to sync because of {e}")
+		else:
+			print("No internet. Not able to sync right now. ¯\\_(ツ)_/¯ ")
+		scheduler.resume()
+
+
+
+if not os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+	app.config.from_object(Config())
+
+	# Initialize the scheduler
+	scheduler = APScheduler()
+	scheduler.init_app(app)
+	scheduler.start()
+
+	# Add the example task to the scheduler
+	scheduler.add_job(
+		id='S3_SYNC',
+		func=s3_syncer,
+		trigger='interval',  # Interval-based trigger
+		seconds=60  # Run every 2 hrs = 2*60*60 seconds
+	)
+
 
 
 UPLOAD_PATH = "./uploads"
@@ -130,28 +201,40 @@ def register():
 	try:
 		db.session.commit()
 	except Exception as e:
-		return jsonify({'message' : 'User with same email address already exists.'}), http_status_codes['HTTP_400_BAD_REQUEST']
+		return jsonify({'message' : 'A user with same email or username already exists.'}), http_status_codes['HTTP_400_BAD_REQUEST']
 
-	# Send emails concurrently
-	otp = "".join(str(random.randint(0,9)) for _ in range(6))
-	otp_list = get_otp_list(OTP_STORE_PATH)
-	otp_list.append({'id':new_user.id, 'otp' : otp})
-	put_otp_list(OTP_STORE_PATH, otp_list)
-	subject = 'OTP verification of the user at SyncHub'
-	email_html = generate_otp_email(otp)
-	send_emails_concurrently(SENDER_EMAIL, SENDER_EMAIL_KEY, [new_user.email], subject, email_html)
-
-	return jsonify({
-		"message":"OTP sent, Checkout the email", 
-		"user_id" : new_user.id 
-	}), 201
+	if check_internet():
+		# Send emails concurrently
+		otp = "".join(str(random.randint(0,9)) for _ in range(6))
+		otp_list = get_otp_list(OTP_STORE_PATH)
+		otp_list.append({'id':new_user.id, 'otp' : otp})
+		put_otp_list(OTP_STORE_PATH, otp_list)
+		subject = 'OTP verification of the user at SyncHub'
+		email_html = generate_otp_email(otp)
+		send_emails_concurrently(SENDER_EMAIL, SENDER_EMAIL_KEY, [new_user.email], subject, email_html)
+		return jsonify({
+			"message":"OTP sent, Checkout the email", 
+			"user_id" : new_user.id,
+			"otp_required" : True
+		}), 201
+	else:
+		if not new_user.token:
+			access_token = create_access_token(identity=new_user.email)
+			new_user.token = access_token
+			db.session.commit()
+		return jsonify({
+			"message" : "No OTP required, Please try to login directly !!",
+			"user_id" : new_user.id,
+			"otp_required" : False
+		}), 201
 
 
 @views_bp.route('/verify', methods=['POST'], strict_slashes=False)
 def register_verification():
 	data = request.json
-	user_id = data.get('user_id')
+	user_id = int(data.get('user_id'))
 	otp = data.get('otp')
+	print("data: ", data)
 
 	if not (user_id and otp.strip()):
 		return jsonify({"message": "User Id and OTP are required"}), http_status_codes['HTTP_400_BAD_REQUEST']
@@ -194,7 +277,7 @@ def login():
 
 	if "@" in username_or_email:
 		user = User.query.filter_by(email=username_or_email).first()
-	else:
+	if not user:
 		user = User.query.filter_by(username=username_or_email).first()
 	
 	if user is None or not user.check_password(password):
@@ -260,39 +343,6 @@ def is_fully_authorized(current_user_email):
 
 	return True, None, current_user
 
-"""
-2. show a dashboard of services to the user
-	- storage service (It should be synced with AWS S3 when online)
-		- able to create buckets (Sync process - create this bucket on aws also)
-			- EVERYTHING IS AN OBJECT (we'll record this in our database - syncd flag)
-			- user can create folders (Sync process - create folder)
-			- user can put any type of file in the choosen bucket (Sync p - upload file)
-			- user should be able to open & run following things on the frontend -
-				- image
-				- video
-				- audio
-
-	- compute service
-		- NEXT SET OF FEATURES
-
-	
-on dashboard, we want to show user services
-	- storage
-		- Bucket1
-			- dir1
-				- file1
-				- dir2
-					- file1
-		- Bucket2
-			- ...
-		- Bucket3
-			- ...
-
-	- compute
-		- FEATURES WILL BE ADDED LATER
-
-"""
-
 
 @views_bp.route('/dashboard', methods=['GET'], strict_slashes=False)
 @jwt_required()
@@ -313,28 +363,18 @@ def dashboard():
 	return jsonify(profile), http_status_codes['HTTP_200_OK']
 
 
-@views_bp.route('/get_file/<int:object_id>', methods=['GET'])
-@jwt_required()
-def get_file(object_id):
-	current_user_email = get_jwt_identity()
-	valid, json_val, current_user = is_fully_authorized(current_user_email)
-	if not valid:
-		return json_val
-	
-	storage_obj = db.session.query(Storage).get(object_id)
-	
+@views_bp.route('/get_file/<object_hash>', methods=['GET'])
+def get_file(object_hash:str):
+	storage_obj = db.session.query(Storage).get(int(decrypt_message(object_hash.encode(), get_fernet_key(SECRET_KEY))))
 	if not storage_obj or not storage_obj.local_obj_link:
 		return jsonify({"message": "File not found."}), http_status_codes['HTTP_404_NOT_FOUND']
-	
 	file_path = storage_obj.local_obj_link
-	directory = UPLOAD_PATH
-
-	return send_from_directory(directory, file_path.split('/')[-1], as_attachment=True)
+	return send_file(file_path, mimetypes.guess_type(file_path)[0], as_attachment=False)
 
 
 @views_bp.route('/create_bucket', methods=['POST'], strict_slashes=False)
 @jwt_required()
-def create_bucket():
+def create_local_bucket():
 	current_user_email = get_jwt_identity()
 	valid, json_val, current_user = is_fully_authorized(current_user_email)
 	if not valid:
@@ -364,7 +404,7 @@ def create_bucket():
 
 @views_bp.route('/create_folder', methods=['POST'], strict_slashes=False)
 @jwt_required()
-def create_folder():
+def create_local_folder():
 	current_user_email = get_jwt_identity()
 	valid, json_val, current_user = is_fully_authorized(current_user_email)
 	if not valid:
@@ -399,7 +439,7 @@ def create_folder():
 
 @views_bp.route('/create_object', methods=['POST'], strict_slashes=False)
 @jwt_required()
-def create_object():
+def create_local_object():
 	current_user_email = get_jwt_identity()
 	valid, json_val, current_user = is_fully_authorized(current_user_email)
 	if not valid:
@@ -459,7 +499,7 @@ def create_object():
 
 @views_bp.route('/delete', methods=['DELETE'], strict_slashes=False)
 @jwt_required()
-def delete_object():
+def delete_local_object():
     current_user_email = get_jwt_identity()
     valid, json_val, current_user = is_fully_authorized(current_user_email)
     if not valid:
@@ -520,7 +560,7 @@ def delete_object():
         db.session.delete(storage_obj)
 
     db.session.commit()
-    return jsonify({"message": "Object deleted successfully."}), 200
+    return jsonify({"message": "Object deleted successfully."}), 204
 
 
 

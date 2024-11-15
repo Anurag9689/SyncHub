@@ -4,6 +4,7 @@ coordinates.json
 extra_code*
 otps.json
 uploads*
+frontend/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

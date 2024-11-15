@@ -1,15 +1,22 @@
+import os
+import pytz
 import json
-from utils import IST
 from enum import Enum
 from flask import url_for
 from datetime import datetime
 from dotenv import load_dotenv
+from utils import get_fernet_key, encrypt_message
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
+
+# Initialize IST timezone
+IST = pytz.timezone('Asia/Kolkata')
 
 if not load_dotenv():
     print("Could not load .env file or it is empty. Please check if it exists and is readable.")
     exit(1)
+
+SECRET_KEY = os.getenv('SECRET_KEY')
 
 db = SQLAlchemy()
 
@@ -37,7 +44,7 @@ class User(db.Model):
     def check_password(self, password):
         return check_password_hash(self.password, password)
 
-    def get_storage_tree(self):
+    def get_storage_tree(self, generate_url:bool=True):
         user_storage_records = Storage.query.filter_by(user_id=self.id).all()
 
         storage_dict = {record.id: record for record in user_storage_records}
@@ -51,7 +58,10 @@ class User(db.Model):
                 'id': node.id,
                 'folder': node.folder,
                 'local_obj_path': node.local_obj_link,
-                'local_obj_link' : url_for('views.get_file', object_id=node.id, _external=True) if node.local_obj_link else None,
+                'local_obj_link' : (url_for('views.get_file', 
+                                        object_hash=encrypt_message(str(node.id), get_fernet_key(SECRET_KEY)), 
+                                        _external=True) 
+                                    if node.local_obj_link else None) if generate_url else None,
                 's3_obj_link': node.s3_obj_link,
                 'syncd': node.syncd,
                 'is_bucket': node.is_bucket,

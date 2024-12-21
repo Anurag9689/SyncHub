@@ -135,7 +135,7 @@ if not os.environ.get("WERKZEUG_RUN_MAIN") == "true":
 		id='S3_SYNC',
 		func=s3_syncer,
 		trigger='interval',  # Interval-based trigger
-		seconds=60  # Run every 2 hrs = 2*60*60 seconds
+		seconds=60  # Run every 60 seconds
 	)
 
 
@@ -396,7 +396,7 @@ def create_local_bucket():
 	if not valid:
 		return json_val
 	data = request.json
-	bucket_name = secure_filename(data.get('bucket_name', None))
+	bucket_name = secure_filename(data.get('bucket_name', None)).lower()
 	meta_data = data.get('metadata', None)
 	if not bucket_name:
 		return jsonify({"message" : "Please POST the bucket name."}), http_status_codes['HTTP_406_NOT_ACCEPTABLE']
@@ -426,7 +426,7 @@ def create_local_folder():
 	if not valid:
 		return json_val
 	data = request.json
-	folder_name = secure_filename(data.get('folder_name'))
+	folder_name = secure_filename(data.get('folder_name')).lower()
 	meta_data = data.get('metadata')
 	parent_id = data.get('parent_id')
 	if not folder_name:
@@ -463,7 +463,7 @@ def create_local_object():
 
 	try:
 		object_file = request.files['object']
-		object_name = secure_filename(object_file.filename)
+		object_name = secure_filename(object_file.filename).lower()
 	except Exception as e:
 		return jsonify({"message" : f"Please POST 'object' file correctly. {str(e)}"}), http_status_codes['HTTP_406_NOT_ACCEPTABLE']
 
